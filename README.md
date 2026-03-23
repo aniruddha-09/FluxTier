@@ -1,4 +1,4 @@
-# Distributed Task Scheduler (Go)
+FluxTier(Go)
 
 A highly reliable and distributed task scheduler designed to handle thousands of delayed tasks with "Exactly-Once" delivery semantics. 
 
