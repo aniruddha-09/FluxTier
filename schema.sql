@@ -14,3 +14,13 @@ CREATE TABLE IF NOT EXISTS tasks (
 
 CREATE INDEX IF NOT EXISTS idx_tasks_queue_state ON tasks(queue_name, state);
 CREATE INDEX IF NOT EXISTS idx_tasks_run_at ON tasks(run_at);
+
+-- Lease sweeper: PROCESSING rows whose locked_until has passed.
+CREATE INDEX IF NOT EXISTS idx_tasks_processing_lease
+    ON tasks (locked_until)
+    WHERE state = 'PROCESSING' AND locked_until IS NOT NULL;
+
+-- Dispatch repair: PENDING rows that are already due.
+CREATE INDEX IF NOT EXISTS idx_tasks_pending_run_at
+    ON tasks (run_at)
+    WHERE state = 'PENDING';

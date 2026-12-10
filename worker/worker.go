@@ -2,33 +2,71 @@ package worker
 
 import (
 	"context"
-	"fmt"
+	"errors"
 	"log"
-	"math"
 	"time"
 
+	"github.com/distributed-scheduler/models"
 	"github.com/distributed-scheduler/storage"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/redis/go-redis/v9"
 )
 
+type Executor func(payload []byte) error
+
 type Worker struct {
-	id        string
-	queueName string
-	pg        *storage.PostgresStore
-	redis     *storage.RedisStore
-	stopChan  chan struct{}
+	id         string
+	queueName  string
+	pg         *storage.PostgresStore
+	redis      *storage.RedisStore
+	stopChan   chan struct{}
+	execute    Executor
+	retryDelay func(attempt int) time.Duration
+	lease      time.Duration
 }
 
-func NewWorker(queueName string, pg *storage.PostgresStore, rdb *storage.RedisStore) *Worker {
-	return &Worker{
-		id:        uuid.New().String(),
-		queueName: queueName,
-		pg:        pg,
-		redis:     rdb,
-		stopChan:  make(chan struct{}),
+type Option func(*Worker)
+
+func WithExecutor(fn Executor) Option {
+	return func(w *Worker) {
+		if fn != nil {
+			w.execute = fn
+		}
 	}
+}
+
+func WithRetryDelay(fn func(attempt int) time.Duration) Option {
+	return func(w *Worker) {
+		if fn != nil {
+			w.retryDelay = fn
+		}
+	}
+}
+
+func WithLease(d time.Duration) Option {
+	return func(w *Worker) {
+		if d > 0 {
+			w.lease = d
+		}
+	}
+}
+
+func NewWorker(queueName string, pg *storage.PostgresStore, rdb *storage.RedisStore, opts ...Option) *Worker {
+	w := &Worker{
+		id:         uuid.New().String(),
+		queueName:  queueName,
+		pg:         pg,
+		redis:      rdb,
+		stopChan:   make(chan struct{}),
+		execute:    execute,
+		retryDelay: RetryDelay,
+		lease:      5 * time.Minute,
+	}
+	for _, opt := range opts {
+		opt(w)
+	}
+	return w
 }
 
 func (w *Worker) Start() {
@@ -41,7 +79,7 @@ func (w *Worker) Stop() {
 }
 
 func (w *Worker) poll() {
-	queueKey := "queue:ready:" + w.queueName
+	queueKey := storage.ReadyQueueKey(w.queueName)
 	ctx := context.Background()
 
 	for {
@@ -50,25 +88,25 @@ func (w *Worker) poll() {
 			log.Printf("[Worker %s] Stopping...\n", w.id)
 			return
 		default:
-			// BRPOP blocks until an element is available
 			res, err := w.redis.Client.BRPop(ctx, 5*time.Second, queueKey).Result()
 			if err != nil {
-				if err != redis.Nil {
+				if !errors.Is(err, redis.Nil) {
 					log.Printf("[Worker %s] Error from redis: %v\n", w.id, err)
-					time.Sleep(1 * time.Second) // backoff on error
+					time.Sleep(time.Second)
 				}
 				continue
 			}
-
 			if len(res) == 2 {
-				taskID := res[1]
-				w.processTask(taskID)
+				w.Process(res[1])
 			}
 		}
 	}
 }
 
-func (w *Worker) processTask(taskIDStr string) {
+// Process claims one queued task and runs it. The claim is conditional on
+// state QUEUED, and the completion update is conditional on state PROCESSING,
+// so a lease reclaim that runs during execution is not overwritten.
+func (w *Worker) Process(taskIDStr string) {
 	ctx := context.Background()
 	taskID, err := uuid.Parse(taskIDStr)
 	if err != nil {
@@ -76,107 +114,117 @@ func (w *Worker) processTask(taskIDStr string) {
 		return
 	}
 
-	// 1. Lock task in Postgres for PROCESSING (Idempotency / Thundering herd prevention)
 	tx, err := w.pg.Pool.Begin(ctx)
 	if err != nil {
+		log.Printf("[Worker %s] Begin failed: %v\n", w.id, err)
 		w.requeue(taskIDStr)
 		return
 	}
 	defer tx.Rollback(ctx)
 
 	var payload []byte
-	var attempts int
-	
-	// Ensure we lock the row and only process if it's currently QUEUED.
-	err = tx.QueryRow(ctx,
-		`UPDATE tasks SET state = 'PROCESSING', updated_at = NOW(), attempts = attempts + 1, locked_until = NOW() + INTERVAL '5 minutes'
-		 WHERE id = $1 AND state = 'QUEUED'
-		 RETURNING payload, attempts`,
-		taskID,
-	).Scan(&payload, &attempts)
-
-	if err == pgx.ErrNoRows {
-		log.Printf("[Worker %s] Task %s already processed or not queued.\n", w.id, taskIDStr)
-		return // Dead letter or already handled by another worker
-	} else if err != nil {
+	var attempts, maxAttempts int
+	err = tx.QueryRow(ctx, `
+		UPDATE tasks
+		SET state = 'PROCESSING',
+		    updated_at = NOW(),
+		    attempts = attempts + 1,
+		    locked_until = NOW() + ($2 * INTERVAL '1 second')
+		WHERE id = $1 AND state = 'QUEUED'
+		RETURNING payload, attempts, max_attempts
+	`, taskID, w.leaseSeconds()).Scan(&payload, &attempts, &maxAttempts)
+	if errors.Is(err, pgx.ErrNoRows) {
+		log.Printf("[Worker %s] Task %s is not queued.\n", w.id, taskIDStr)
+		return
+	}
+	if err != nil {
 		log.Printf("[Worker %s] DB error locking task %s: %v\n", w.id, taskIDStr, err)
 		w.requeue(taskIDStr)
 		return
 	}
-
-	// Commit locking
-	tx.Commit(ctx)
-
-	// 2. Execute Task Logic
-	log.Printf("[Worker %s] Executing task %s (Attempt %d)...\n", w.id, taskIDStr, attempts)
-	execErr := execute(payload)
-
-	// 3. Update DB state post-execution
-	if execErr != nil {
-		log.Printf("[Worker %s] Task %s failed: %v\n", w.id, taskIDStr, execErr)
-		w.handleFailure(taskIDStr, execErr.Error(), attempts)
+	if err := tx.Commit(ctx); err != nil {
+		log.Printf("[Worker %s] Commit failed for task %s: %v\n", w.id, taskIDStr, err)
+		w.requeue(taskIDStr)
 		return
 	}
 
-	// Success
-	_, err = w.pg.Pool.Exec(ctx,
-		`UPDATE tasks SET state = 'COMPLETED', updated_at = NOW(), locked_until = NULL WHERE id = $1`,
-		taskID,
-	)
-	if err != nil {
-		log.Printf("[Worker %s] Failed to mark task %s as COMPLETED: %v\n", w.id, taskIDStr, err)
-	} else {
-		log.Printf("[Worker %s] Task %s completed successfully.\n", w.id, taskIDStr)
+	log.Printf("[Worker %s] Executing task %s (attempt %d)\n", w.id, taskIDStr, attempts)
+	if execErr := w.execute(payload); execErr != nil {
+		log.Printf("[Worker %s] Task %s failed: %v\n", w.id, taskIDStr, execErr)
+		w.handleFailure(ctx, taskID, execErr.Error(), attempts, maxAttempts)
+		return
 	}
+
+	tag, err := w.pg.Pool.Exec(ctx, `
+		UPDATE tasks
+		SET state = 'COMPLETED', updated_at = NOW(), locked_until = NULL
+		WHERE id = $1 AND state = 'PROCESSING'
+	`, taskID)
+	if err != nil {
+		log.Printf("[Worker %s] Failed to mark task %s completed: %v\n", w.id, taskIDStr, err)
+		return
+	}
+	if tag.RowsAffected() == 0 {
+		log.Printf("[Worker %s] Task %s was no longer PROCESSING; completion ignored\n", w.id, taskIDStr)
+		return
+	}
+	log.Printf("[Worker %s] Task %s completed\n", w.id, taskIDStr)
+}
+
+func (w *Worker) leaseSeconds() int64 {
+	secs := int64(w.lease / time.Second)
+	if secs < 1 {
+		secs = 1
+	}
+	return secs
 }
 
 func (w *Worker) requeue(taskID string) {
-	// Simple re-push to list if DB is unavailable.
-	w.redis.Client.LPush(context.Background(), "queue:ready:"+w.queueName, taskID)
+	if err := w.redis.Client.LPush(context.Background(), storage.ReadyQueueKey(w.queueName), taskID).Err(); err != nil {
+		log.Printf("[Worker %s] Failed to requeue task %s: %v\n", w.id, taskID, err)
+	}
 }
 
-func (w *Worker) handleFailure(taskIDStr string, errorMessage string, currentAttempt int) {
-	ctx := context.Background()
-	taskID, _ := uuid.Parse(taskIDStr)
-
-	maxAttempts := 3 // Simplified parameter
-	if currentAttempt >= maxAttempts {
-		// Mark failed permanently
-		w.pg.Pool.Exec(ctx,
-			`UPDATE tasks SET state = 'FAILED', last_error = $1, updated_at = NOW(), locked_until = NULL WHERE id = $2`,
-			errorMessage, taskID,
-		)
-		log.Printf("[Worker %s] Task %s reached max attempts and marked as FAILED.\n", w.id, taskIDStr)
+func (w *Worker) handleFailure(ctx context.Context, taskID uuid.UUID, errorMessage string, attempt, maxAttempts int) {
+	if models.LeaseExhausted(attempt, maxAttempts) {
+		tag, err := w.pg.Pool.Exec(ctx, `
+			UPDATE tasks
+			SET state = 'FAILED', last_error = $2, updated_at = NOW(), locked_until = NULL
+			WHERE id = $1 AND state = 'PROCESSING'
+		`, taskID, errorMessage)
+		if err != nil {
+			log.Printf("[Worker %s] Failed to mark task %s FAILED: %v\n", w.id, taskID, err)
+			return
+		}
+		if tag.RowsAffected() == 0 {
+			log.Printf("[Worker %s] Task %s was reclaimed before it could be failed\n", w.id, taskID)
+			return
+		}
+		log.Printf("[Worker %s] Task %s reached max attempts and was marked FAILED\n", w.id, taskID)
 		return
 	}
 
-	// Exponential backoff calculation: 2s, 4s, 8s -> stored in Redis Delayed Set
-	delaySeconds := int(math.Pow(2, float64(currentAttempt)))
-	runAt := time.Now().Add(time.Duration(delaySeconds) * time.Second)
-
-	// Update state back to PENDING and save error
-	_, err := w.pg.Pool.Exec(ctx,
-		`UPDATE tasks SET state = 'PENDING', last_error = $1, updated_at = NOW(), run_at = $2, locked_until = NULL WHERE id = $3`,
-		errorMessage, runAt, taskID,
-	)
-	if err == nil {
-		// Set in Redis Delayed Set
-		w.redis.Client.ZAdd(ctx, "tasks:delayed", redis.Z{
-			Score:  float64(runAt.UnixMilli()),
-			Member: taskIDStr,
-		})
-		log.Printf("[Worker %s] Task %s scheduled for retry at %v\n", w.id, taskIDStr, runAt)
+	delay := w.retryDelay(attempt)
+	runAt := time.Now().Add(delay)
+	tag, err := w.pg.Pool.Exec(ctx, `
+		UPDATE tasks
+		SET state = 'PENDING', last_error = $2, updated_at = NOW(), run_at = $3, locked_until = NULL
+		WHERE id = $1 AND state = 'PROCESSING'
+	`, taskID, errorMessage, runAt)
+	if err != nil {
+		log.Printf("[Worker %s] Failed to schedule retry for task %s: %v\n", w.id, taskID, err)
+		return
 	}
-}
-
-// Dummy execution function representing business logic
-func execute(payload []byte) error {
-	// Simulate work
-	time.Sleep(1 * time.Second)
-	// Randomly fail sometimes to simulate retries (e.g. string matching "fail_me")
-	str := string(payload)
-	if len(str) > 0 && str[8:9] == "X" { // just fake random error for e2e
-		return fmt.Errorf("simulated execution error")
+	if tag.RowsAffected() == 0 {
+		log.Printf("[Worker %s] Task %s was reclaimed before retry could be scheduled\n", w.id, taskID)
+		return
 	}
-	return nil
+	if err := w.redis.Client.ZAdd(ctx, storage.DelayedSetKey, redis.Z{
+		Score:  float64(runAt.UnixMilli()),
+		Member: taskID.String(),
+	}).Err(); err != nil {
+		log.Printf("[Worker %s] Task %s marked PENDING but Redis enqueue failed: %v\n", w.id, taskID, err)
+		return
+	}
+	log.Printf("[Worker %s] Task %s scheduled for retry at %s\n", w.id, taskID, runAt.Format(time.RFC3339))
 }
