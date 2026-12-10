@@ -16,7 +16,7 @@ func RequestIDMiddleware() gin.HandlerFunc {
 		reqID := uuid.New().String()
 		c.Set("request_id", reqID)
 		c.Writer.Header().Set("X-Request-Id", reqID)
-		
+
 		log.Printf("[API] Request started - filter=%s path=%s", reqID, c.Request.URL.Path)
 
 		c.Next()
@@ -75,11 +75,30 @@ func TokenBucketRateLimiter(rdb *redis.Client, ratePerSec float64, capacity int)
 			return
 		}
 
-		if res.(int64) == 0 {
+		allowed, ok := scriptAllowed(res)
+		if !ok {
+			log.Printf("[API] Rate limiter unexpected result type %T\n", res)
+			c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": "Internal Server Error"})
+			return
+		}
+		if !allowed {
 			c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{"error": "Too Many Requests"})
 			return
 		}
 
 		c.Next()
+	}
+}
+
+func scriptAllowed(res any) (allowed bool, ok bool) {
+	switch v := res.(type) {
+	case int64:
+		return v != 0, true
+	case int:
+		return v != 0, true
+	case string:
+		return v == "1", true
+	default:
+		return false, false
 	}
 }

@@ -30,3 +30,10 @@ type Task struct {
 	LastError   *string         `json:"last_error"`
 	LockedUntil *time.Time      `json:"locked_until"`
 }
+
+// LeaseExhausted reports whether a claimed task has used its retry budget.
+// attempts includes the claim that moved the task to PROCESSING.
+// A non-positive maxAttempts means retries are not capped.
+func LeaseExhausted(attempts, maxAttempts int) bool {
+	return maxAttempts > 0 && attempts >= maxAttempts
+}

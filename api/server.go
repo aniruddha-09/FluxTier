@@ -40,6 +40,10 @@ func (s *Server) Start(addr string) error {
 	return s.router.Run(addr)
 }
 
+func (s *Server) Handler() http.Handler {
+	return s.router
+}
+
 type CreateTaskRequest struct {
 	QueueName string          `json:"queue_name" binding:"required"`
 	Payload   json.RawMessage `json:"payload" binding:"required"`
@@ -81,7 +85,7 @@ func (s *Server) CreateTask(c *gin.Context) {
 	}
 
 	// 2. Add to Redis Sorted Set
-	err = s.redis.Client.ZAdd(ctx, "tasks:delayed", redis.Z{
+	err = s.redis.Client.ZAdd(ctx, storage.DelayedSetKey, redis.Z{
 		Score:  float64(task.RunAt.UnixMilli()),
 		Member: task.ID.String(),
 	}).Err()
